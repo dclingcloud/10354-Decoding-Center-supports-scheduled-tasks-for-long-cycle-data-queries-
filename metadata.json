@@ -1,0 +1,6 @@
+{
+  "name": "NGPM 解码中心 - 长周期 IP 地址查询",
+  "description": "NGPM 网络性能与解码中心原型系统，支持数据包下载与长周期批量 IP 地址及过滤条件异步查询、分片检索与结果导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
