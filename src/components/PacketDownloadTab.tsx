@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import { Download, HelpCircle, MinusCircle, Plus, AlertCircle, ArrowRight } from 'lucide-react';
 import { FilterMode, NetworkInterfaceOption, ProtocolType, QuickFilterRow } from '../types';
 import { validateQuickFilterRows } from '../utils/ipAndFilterUtils';
+import { InterfaceSelectorDropdown } from './InterfaceSelectorDropdown';
+import { Layer2FilterPanel } from './Layer2FilterPanel';
+import { AdvancedFilterPanel } from './AdvancedFilterPanel';
 
 interface PacketDownloadTabProps {
   interfaces: NetworkInterfaceOption[];
@@ -16,7 +19,7 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
   globalTimeEnd,
   onSwitchToLongPeriod,
 }) => {
-  const [selectedInterfaceId, setSelectedInterfaceId] = useState<string>('');
+  const [selectedInterfaceIds, setSelectedInterfaceIds] = useState<string[]>([]);
   const [filterMode, setFilterMode] = useState<FilterMode>('quick');
   const [rows, setRows] = useState<QuickFilterRow[]>([
     {
@@ -28,8 +31,7 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
       protocol: '全部',
     },
   ]);
-  const [l2Vlan, setL2Vlan] = useState('');
-  const [l2Mac, setL2Mac] = useState('');
+  const [l2Protocol, setL2Protocol] = useState('全部');
   const [bpfExpr, setBpfExpr] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(
     null
@@ -79,8 +81,8 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
   };
 
   const handleDownloadPcap = () => {
-    if (!selectedInterfaceId) {
-      setFeedback({ type: 'error', text: '请先选择对象接口后再执行数据包下载。' });
+    if (selectedInterfaceIds.length === 0) {
+      setFeedback({ type: 'error', text: '请先选择对象接口或接口分析组后再执行数据包下载。' });
       return;
     }
     if (filterMode === 'quick') {
@@ -91,18 +93,20 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
       }
     }
 
-    const iface = interfaces.find((i) => i.id === selectedInterfaceId);
+    const selectedIfaces = interfaces.filter((i) => selectedInterfaceIds.includes(i.id));
+    const displayNames = selectedIfaces.map((i) => i.name).join(', ');
+    const firstCode = selectedIfaces[0]?.code || 'IFACE';
     setFeedback({
       type: 'success',
-      text: `已触发短周期同步 PCAP 数据包下载：接口 [${iface?.code}]，时间窗 [${globalTimeStart} ~ ${globalTimeEnd}]（1小时窗口）。`,
+      text: `已触发短周期同步 PCAP 数据包下载：接口/分析组 [${displayNames}]，时间窗 [${globalTimeStart} ~ ${globalTimeEnd}]（1小时窗口）。`,
     });
 
-    const content = `NGPM PCAP Packet Capture Export\nInterface: ${iface?.name}\nWindow: ${globalTimeStart} ~ ${globalTimeEnd}\nFilter Mode: ${filterMode}\n`;
+    const content = `NGPM PCAP Packet Capture Export\nInterfaces: ${displayNames}\nWindow: ${globalTimeStart} ~ ${globalTimeEnd}\nFilter Mode: ${filterMode}\n`;
     const blob = new Blob([content], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `NGPM_PCAP_${iface?.code}_${globalTimeStart.replace(/[:\s-]/g, '')}.pcap`;
+    a.download = `NGPM_PCAP_${firstCode}_${globalTimeStart.replace(/[:\s-]/g, '')}.pcap`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -121,7 +125,7 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => onSwitchToLongPeriod(selectedInterfaceId, rows)}
+          onClick={() => onSwitchToLongPeriod(selectedInterfaceIds.join(','), rows)}
           className="inline-flex items-center gap-1 text-[#0091ff] hover:text-[#007acc] font-medium whitespace-nowrap shrink-0 cursor-pointer"
         >
           <span>前往长周期IP地址查询</span>
@@ -132,23 +136,16 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
       {/* Form row 1: 接口选择 */}
       <div className="flex items-center mb-6">
         <label className="w-24 text-xs text-gray-600 shrink-0">接口选择</label>
-        <div className="w-72">
-          <select
-            value={selectedInterfaceId}
-            onChange={(e) => {
-              setSelectedInterfaceId(e.target.value);
-              setFeedback(null);
-            }}
-            className="w-full h-8 px-3 text-xs border border-gray-300 rounded-xs bg-white text-gray-800 focus:outline-none focus:border-[#0091ff]"
-          >
-            <option value="">请选择对象接口</option>
-            {interfaces.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        <InterfaceSelectorDropdown
+          interfaces={interfaces}
+          selectedIds={selectedInterfaceIds}
+          onChange={(nextIds) => {
+            setSelectedInterfaceIds(nextIds);
+            setFeedback(null);
+          }}
+          placeholder="请选择对象接口"
+          widthClass="w-[340px]"
+        />
       </div>
 
       {/* Form row 2: 过滤选择 */}
@@ -195,9 +192,9 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
       </div>
 
       {/* Filter Panel Box (faithful to prototype screenshot) */}
-      <div className="ml-12 bg-[#f7f8fa] border border-gray-200/80 rounded-xs p-5 mb-6 min-h-[260px]">
+      <div className="ml-12 mb-6">
         {filterMode === 'quick' && (
-          <>
+          <div className="bg-[#f7f8fa] border border-gray-200/80 rounded-xs p-5 min-h-[260px]">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-gray-200">
               <div className="flex items-center gap-1.5 relative">
                 <span className="text-xs font-semibold text-gray-800">快速过滤器</span>
@@ -303,52 +300,15 @@ export const PacketDownloadTab: React.FC<PacketDownloadTabProps> = ({
                 </div>
               ))}
             </div>
-          </>
+          </div>
         )}
 
         {filterMode === 'l2' && (
-          <div className="space-y-4">
-            <div className="text-xs font-semibold text-gray-800 pb-3 border-b border-gray-200">
-              二层过滤器 (VLAN / MAC 过滤)
-            </div>
-            <div className="grid grid-cols-2 gap-6 max-w-2xl">
-              <div>
-                <label className="block text-xs text-gray-600 mb-1.5">VLAN ID</label>
-                <input
-                  type="text"
-                  value={l2Vlan}
-                  onChange={(e) => setL2Vlan(e.target.value)}
-                  placeholder="支持单个VLAN或范围 (1-4094)，如 100, 200-210"
-                  className="w-full h-8 px-2.5 text-xs bg-white border border-gray-300 rounded-xs focus:outline-none focus:border-[#0091ff]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-gray-600 mb-1.5">MAC 地址</label>
-                <input
-                  type="text"
-                  value={l2Mac}
-                  onChange={(e) => setL2Mac(e.target.value)}
-                  placeholder="例如 00:1A:2B:3C:4D:5E"
-                  className="w-full h-8 px-2.5 text-xs bg-white border border-gray-300 rounded-xs focus:outline-none focus:border-[#0091ff]"
-                />
-              </div>
-            </div>
-          </div>
+          <Layer2FilterPanel value={l2Protocol} onChange={setL2Protocol} />
         )}
 
         {filterMode === 'advanced' && (
-          <div className="space-y-3">
-            <div className="text-xs font-semibold text-gray-800 pb-3 border-b border-gray-200">
-              高级过滤器 (BPF 表达式)
-            </div>
-            <textarea
-              rows={4}
-              value={bpfExpr}
-              onChange={(e) => setBpfExpr(e.target.value)}
-              placeholder="输入标准 BPF 过滤语法，例如：(host 10.24.16.10 or net 172.16.88.0/24) and tcp port 443"
-              className="w-full p-2.5 text-xs font-mono bg-white border border-gray-300 rounded-xs focus:outline-none focus:border-[#0091ff]"
-            />
-          </div>
+          <AdvancedFilterPanel value={bpfExpr} onChange={setBpfExpr} />
         )}
       </div>
 

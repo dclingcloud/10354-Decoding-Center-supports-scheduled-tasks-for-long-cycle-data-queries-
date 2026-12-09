@@ -3,6 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      try {
+        var desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+        if (desc && desc.get && !desc.set && desc.configurable !== false) {
+          var currentFetch = window.fetch;
+          Object.defineProperty(window, 'fetch', {
+            configurable: true,
+            enumerable: true,
+            get: function () {
+              return currentFetch;
+            },
+            set: function (fn) {
+              if (typeof fn === 'function') currentFetch = fn;
+            },
+          });
+        }
+      } catch (e) {}
+    </script>
     <title>NGPM 解码中心 - 长周期 IP 地址查询</title>
     <meta name="description" content="NGPM 网络性能与解码中心原型系统，支持数据包下载与长周期批量 IP 地址及过滤条件异步查询、分片检索与结果导出。" />
     <meta property="og:title" content="NGPM 解码中心 - 长周期 IP 地址查询" />

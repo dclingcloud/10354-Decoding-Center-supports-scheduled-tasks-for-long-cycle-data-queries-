@@ -21,6 +21,7 @@ export interface NetworkInterfaceOption {
   id: string;
   name: string;
   code: string;
+  category: 'group' | 'interface'; // 'group' = 接口分析组, 'interface' = 接口
   bandwidth: string;
   lineType: string;
   baseRpm: number; // baseline records per minute in thousands
@@ -107,6 +108,7 @@ export interface QueryTask {
   filterMode: FilterMode;
   filterRows: QuickFilterRow[];
   activeFilterCount: number;
+  l2Protocol?: string;
   l2Vlan?: string;
   l2Mac?: string;
   advancedExpr?: string;

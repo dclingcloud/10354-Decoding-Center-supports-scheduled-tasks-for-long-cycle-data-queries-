@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   Upload,
   Trash2,
@@ -50,6 +50,9 @@ import {
   PRESET_BATCH_IP_WITH_INVALID,
 } from '../utils/mockDataAndExport';
 import { TaskDetailModal } from './TaskDetailModal';
+import { InterfaceSelectorDropdown } from './InterfaceSelectorDropdown';
+import { Layer2FilterPanel } from './Layer2FilterPanel';
+import { AdvancedFilterPanel } from './AdvancedFilterPanel';
 
 interface LongPeriodIpQueryTabProps {
   interfaces: NetworkInterfaceOption[];
@@ -64,6 +67,315 @@ interface LongPeriodIpQueryTabProps {
   previewFloatTriggerCount: number;
 }
 
+const QueryConditionSummaryCell: React.FC<{ task: QueryTask }> = ({ task }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const measureItemsRef = useRef<HTMLDivElement>(null);
+  const measureBadgeRef = useRef<HTMLSpanElement>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
+  const isBatchIpMode = task.batchIps.length > 0;
+  const directionLabel =
+    task.matchDirection === 'both'
+      ? '源或目的 (默认)'
+      : task.matchDirection === 'src'
+      ? '仅作为源'
+      : '仅作为目的';
+
+  // Extract individual condition items from the task configuration
+  const { items, modeLabel, filterRowDetails } = useMemo(() => {
+    if (task.batchIps.length > 0) {
+      return {
+        items: task.batchIps,
+        modeLabel: '批量IP查询',
+        filterRowDetails: [] as string[],
+      };
+    }
+
+    if (task.filterMode === 'l2') {
+      const l2Items: string[] = [];
+      if (task.l2Protocol?.trim()) {
+        l2Items.push(`二层协议: ${task.l2Protocol.trim()}`);
+      } else {
+        if (task.l2Vlan?.trim()) l2Items.push(`VLAN ID: ${task.l2Vlan.trim()}`);
+        if (task.l2Mac?.trim()) l2Items.push(`MAC地址: ${task.l2Mac.trim()}`);
+        if (l2Items.length === 0) l2Items.push('二层协议: 全部');
+      }
+      return {
+        items: l2Items,
+        modeLabel: '过滤选择查询（二层过滤器）',
+        filterRowDetails: l2Items,
+      };
+    }
+
+    if (task.filterMode === 'advanced') {
+      const advItems = task.advancedExpr?.trim()
+        ? [`表达式: ${task.advancedExpr.trim()}`]
+        : [];
+      return {
+        items: advItems,
+        modeLabel: '过滤选择查询（高级过滤器）',
+        filterRowDetails: advItems,
+      };
+    }
+
+    const activeRows = task.filterRows.filter((r) => !isQuickFilterRowEmpty(r));
+    const extractedItems: string[] = [];
+    const rowSummaries: string[] = [];
+
+    activeRows.forEach((r, idx) => {
+      const rowParts: string[] = [];
+      if (r.srcIp.trim()) {
+        const part = `源IP: ${r.srcIp.trim()}`;
+        rowParts.push(part);
+        extractedItems.push(activeRows.length > 1 ? `[条件${idx + 1}] ${part}` : part);
+      }
+      if (r.srcPort.trim()) {
+        const part = `源端口: ${r.srcPort.trim()}`;
+        rowParts.push(part);
+        extractedItems.push(activeRows.length > 1 ? `[条件${idx + 1}] ${part}` : part);
+      }
+      if (r.dstIp.trim()) {
+        const part = `目的IP: ${r.dstIp.trim()}`;
+        rowParts.push(part);
+        extractedItems.push(activeRows.length > 1 ? `[条件${idx + 1}] ${part}` : part);
+      }
+      if (r.dstPort.trim()) {
+        const part = `目的端口: ${r.dstPort.trim()}`;
+        rowParts.push(part);
+        extractedItems.push(activeRows.length > 1 ? `[条件${idx + 1}] ${part}` : part);
+      }
+      if (r.protocol && r.protocol !== '全部') {
+        const part = `协议: ${r.protocol}`;
+        rowParts.push(part);
+        extractedItems.push(activeRows.length > 1 ? `[条件${idx + 1}] ${part}` : part);
+      }
+      if (rowParts.length > 0) {
+        rowSummaries.push(
+          activeRows.length > 1
+            ? `条件行 ${idx + 1}：${rowParts.join('，')}`
+            : rowParts.join('，')
+        );
+      }
+    });
+
+    return {
+      items: extractedItems,
+      modeLabel: '过滤选择查询（快速过滤器）',
+      filterRowDetails: rowSummaries,
+    };
+  }, [task]);
+
+  const [visibleCount, setVisibleCount] = useState<number>(items.length);
+  const [tooltipPos, setTooltipPos] = useState<{
+    top: number;
+    left: number;
+    placeAbove: boolean;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const calculateVisibleCount = () => {
+      const container = containerRef.current;
+      const measureWrap = measureItemsRef.current;
+      const badgeEl = measureBadgeRef.current;
+      if (!container || !measureWrap) return;
+
+      if (items.length <= 1) {
+        setVisibleCount(items.length);
+        return;
+      }
+
+      const availableWidth = container.clientWidth;
+      if (availableWidth <= 0) return;
+
+      const itemEls = Array.from(measureWrap.children) as HTMLElement[];
+      const gap = 6; // gap-1.5 (6px)
+      const badgeW = (badgeEl?.offsetWidth || 44) + gap;
+
+      // 1. Check if all items fit within availableWidth without needing +X条
+      let totalAllW = 0;
+      for (let i = 0; i < itemEls.length; i++) {
+        totalAllW += itemEls[i].offsetWidth + (i > 0 ? gap : 0);
+      }
+      if (totalAllW <= availableWidth) {
+        setVisibleCount(items.length);
+        return;
+      }
+
+      // 2. Otherwise calculate how many items fit together with the +X条 badge
+      let usedW = 0;
+      let fitCount = 0;
+      for (let i = 0; i < itemEls.length; i++) {
+        const w = itemEls[i].offsetWidth;
+        const nextW = usedW + (i > 0 ? gap : 0) + w;
+        if (nextW + badgeW <= availableWidth) {
+          usedW = nextW;
+          fitCount = i + 1;
+        } else {
+          break;
+        }
+      }
+
+      setVisibleCount(Math.max(1, Math.min(fitCount, items.length - 1)));
+    };
+
+    calculateVisibleCount();
+
+    const observer = new ResizeObserver(() => {
+      calculateVisibleCount();
+    });
+    if (containerRef.current) {
+      observer.observe(containerRef.current);
+    }
+    return () => observer.disconnect();
+  }, [items]);
+
+  const hiddenCount = Math.max(0, items.length - visibleCount);
+  const visibleItems = items.slice(0, visibleCount);
+
+  const openTooltip = () => {
+    if (hoverCloseTimerRef.current) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const placeAbove = window.innerHeight - rect.bottom < 220 && rect.top > 220;
+    const left = Math.min(Math.max(12, rect.left), window.innerWidth - 360);
+    setTooltipPos({
+      top: placeAbove ? rect.top - 6 : rect.bottom + 6,
+      left,
+      placeAbove,
+    });
+  };
+
+  const scheduleCloseTooltip = () => {
+    if (hoverCloseTimerRef.current) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      setTooltipPos(null);
+    }, 120);
+  };
+
+  if (items.length === 0) {
+    return <span className="text-gray-400">—</span>;
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseEnter={openTooltip}
+      onMouseLeave={scheduleCloseTooltip}
+      className="relative w-full max-w-[240px] cursor-default"
+    >
+      {/* Hidden measurement layer to compute exact pixel widths of each condition item */}
+      <div
+        ref={measureItemsRef}
+        aria-hidden="true"
+        className="invisible fixed -top-96 left-0 flex items-center gap-1.5 whitespace-nowrap pointer-events-none"
+      >
+        {items.map((item, idx) => (
+          <span
+            key={idx}
+            className="inline-flex items-center px-1.5 py-0.5 text-xs font-mono border rounded-xs whitespace-nowrap"
+          >
+            {item}
+          </span>
+        ))}
+      </div>
+      <span
+        ref={measureBadgeRef}
+        aria-hidden="true"
+        className="invisible fixed -top-96 left-0 inline-flex items-center px-1.5 py-0.5 text-xs font-medium border rounded-xs whitespace-nowrap pointer-events-none"
+      >
+        +{items.length}条
+      </span>
+
+      {/* Visible single-line condition list + "+X条" badge */}
+      <div className="flex items-center gap-1.5 overflow-hidden whitespace-nowrap">
+        {visibleItems.map((item, idx) => (
+          <span
+            key={idx}
+            className="inline-flex items-center px-1.5 py-0.5 bg-gray-100 text-gray-700 border border-gray-200 rounded-xs text-xs font-mono truncate max-w-[175px]"
+          >
+            {item}
+          </span>
+        ))}
+        {hiddenCount > 0 && (
+          <span className="inline-flex items-center px-1.5 py-0.5 bg-[#f0f7ff] text-[#0091ff] border border-[#91caff] rounded-xs text-xs font-medium whitespace-nowrap shrink-0">
+            +{hiddenCount}条
+          </span>
+        )}
+      </div>
+
+      {/* Hover Tooltip displaying the task's configured query condition details */}
+      {tooltipPos && (
+        <div
+          onMouseEnter={() => {
+            if (hoverCloseTimerRef.current) {
+              window.clearTimeout(hoverCloseTimerRef.current);
+              hoverCloseTimerRef.current = null;
+            }
+          }}
+          onMouseLeave={scheduleCloseTooltip}
+          style={{
+            top: tooltipPos.top,
+            left: tooltipPos.left,
+            transform: tooltipPos.placeAbove ? 'translateY(-100%)' : undefined,
+          }}
+          className="fixed z-50 w-80 bg-[#1b1d21] text-white text-xs rounded-xs shadow-xl border border-gray-700 p-3 space-y-2"
+        >
+          <div className="flex items-center justify-between border-b border-gray-700 pb-1.5">
+            <span className="text-gray-300 font-medium">{modeLabel}</span>
+            <span className="text-[11px] text-gray-400">共 {items.length} 条条件</span>
+          </div>
+
+          {isBatchIpMode ? (
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-gray-300">
+                <span className="text-gray-400">匹配方向：</span>
+                <span className="text-white font-medium">{directionLabel}</span>
+              </div>
+              <div>
+                <div className="text-[11px] text-gray-400 mb-1">配置 IP 列表：</div>
+                <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1 pr-1">
+                  {task.batchIps.map((ip, i) => (
+                    <span
+                      key={i}
+                      className="px-1.5 py-0.5 bg-gray-800 text-gray-100 border border-gray-700 rounded-xs font-mono text-[11px]"
+                    >
+                      {ip}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-gray-400">配置过滤条件明细：</div>
+              <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                {items.map((cond, i) => (
+                  <div
+                    key={i}
+                    className="px-2 py-1 bg-gray-800 text-gray-100 border border-gray-700 rounded-xs font-mono text-[11px] break-all"
+                  >
+                    {cond}
+                  </div>
+                ))}
+              </div>
+              {filterRowDetails.length > 1 && (
+                <div className="text-[10px] text-gray-400 pt-0.5">
+                  注：行内字段为 AND 关系，多行之间为 OR 关系
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
   interfaces,
   currentUserRole,
@@ -76,13 +388,10 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
   simTokenExpiredOnDownload,
   previewFloatTriggerCount,
 }) => {
-  // 1. Interface selection (FR-02 & Section 12)
-  const [selectedInterfaceId, setSelectedInterfaceId] = useState<string>(
-    prefillInterfaceId || 'if-core-01'
+  // 1. Interface / Interface Analysis Group selection (FR-02 & Section 12)
+  const [selectedInterfaceIds, setSelectedInterfaceIds] = useState<string[]>(
+    prefillInterfaceId ? [prefillInterfaceId] : ['if-core-01']
   );
-  const [interfaceSearch, setInterfaceSearch] = useState<string>('');
-  const [interfaceDropdownOpen, setInterfaceDropdownOpen] = useState<boolean>(false);
-  const dropdownRef = useRef<HTMLDivElement>(null);
 
   // 2. Time range selection & relative-to-absolute freezing (FR-03)
   const [timePreset, setTimePreset] = useState<TimePreset>('7d');
@@ -113,10 +422,10 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
           },
         ]
   );
-  const [l2Vlan, setL2Vlan] = useState<string>('');
-  const [l2Mac, setL2Mac] = useState<string>('');
+  const [l2Protocol, setL2Protocol] = useState<string>('全部');
+  const [l2Vlan] = useState<string>('');
+  const [l2Mac] = useState<string>('');
   const [advancedExpr, setAdvancedExpr] = useState<string>('');
-  const [showFilterRuleTip, setShowFilterRuleTip] = useState<boolean>(false);
 
   // 6. Submission error / info banner
   const [submitAlert, setSubmitAlert] = useState<{
@@ -127,7 +436,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
 
   // 7. Asynchronous Tasks & Completion Floating Modal (FR-06 ~ FR-12)
   const [tasks, setTasks] = useState<QueryTask[]>(INITIAL_TASKS);
-  const [taskTab, setTaskTab] = useState<'active' | 'completed' | 'expired' | 'all'>('active');
+  const [taskTab, setTaskTab] = useState<'all' | 'completed' | 'expired'>('all');
   const [taskKeyword, setTaskKeyword] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [selectedDetailTask, setSelectedDetailTask] = useState<QueryTask | null>(null);
@@ -150,7 +459,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
   // Sync prefill if passed from PacketDownloadTab
   useEffect(() => {
     if (prefillInterfaceId) {
-      setSelectedInterfaceId(prefillInterfaceId);
+      setSelectedInterfaceIds(prefillInterfaceId.split(',').filter(Boolean));
     }
     if (prefillRows && prefillRows.length > 0) {
       setFilterRows(prefillRows);
@@ -160,37 +469,17 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
     }
   }, [prefillInterfaceId, prefillRows]);
 
-  // Close searchable interface dropdown on outside click
-  useEffect(() => {
-    const handleOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setInterfaceDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, []);
-
-  // Filter interfaces by current user role & search query
+  // Filter interfaces by current user role
   const availableInterfaces = useMemo(() => {
     return interfaces.filter((item) => item.allowedRoles.includes(currentUserRole));
   }, [interfaces, currentUserRole]);
 
-  const filteredInterfaces = useMemo(() => {
-    const q = interfaceSearch.trim().toLowerCase();
-    if (!q) return availableInterfaces;
-    return availableInterfaces.filter(
-      (i) =>
-        i.name.toLowerCase().includes(q) ||
-        i.code.toLowerCase().includes(q) ||
-        i.lineType.toLowerCase().includes(q)
-    );
-  }, [availableInterfaces, interfaceSearch]);
-
-  const currentInterface = useMemo(
-    () => availableInterfaces.find((i) => i.id === selectedInterfaceId),
-    [availableInterfaces, selectedInterfaceId]
+  const selectedInterfaces = useMemo(
+    () => availableInterfaces.filter((i) => selectedInterfaceIds.includes(i.id)),
+    [availableInterfaces, selectedInterfaceIds]
   );
+
+  const currentInterface = selectedInterfaces[0];
 
   // Parse Batch IP in real time
   const batchIpParseResult = useMemo(() => parseBatchIpInput(batchIpText, 100), [batchIpText]);
@@ -207,14 +496,21 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
       return filterRows.filter((r) => !isQuickFilterRowEmpty(r));
     }
     if (filterMode === 'l2') {
-      return l2Vlan.trim() || l2Mac.trim()
-        ? [{ id: 'l2', srcIp: l2Vlan, srcPort: '', dstIp: l2Mac, dstPort: '', protocol: '全部' as ProtocolType }]
-        : [];
+      return [
+        {
+          id: 'l2',
+          srcIp: l2Protocol || '全部',
+          srcPort: '',
+          dstIp: '',
+          dstPort: '',
+          protocol: '全部' as ProtocolType,
+        },
+      ];
     }
     return advancedExpr.trim()
       ? [{ id: 'adv', srcIp: advancedExpr, srcPort: '', dstIp: '', dstPort: '', protocol: '全部' as ProtocolType }]
       : [];
-  }, [filterMode, filterRows, l2Vlan, l2Mac, advancedExpr]);
+  }, [filterMode, filterRows, l2Protocol, advancedExpr]);
 
   // Compute time window preview
   const timeWindowPreview = useMemo(
@@ -225,7 +521,10 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
   // Pre-submission lightweight scale estimation based on the single selected condition (批量IP OR 过滤选择)
   const estimatedRowCount = useMemo(() => {
     if (forcePreEstimateOver1M) return 1480000;
-    const baseRpm = currentInterface ? currentInterface.baseRpm : 250;
+    const baseRpm =
+      selectedInterfaces.length > 0
+        ? selectedInterfaces.reduce((sum, item) => sum + item.baseRpm, 0)
+        : 250;
     const hours = Math.max(1, timeWindowPreview.spanHours);
 
     if (queryConditionType === 'batch_ip') {
@@ -242,7 +541,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
     queryConditionType,
     batchIpParseResult.totalExpandedUniqueCount,
     activeFilterRows.length,
-    currentInterface,
+    selectedInterfaces,
     timeWindowPreview.spanHours,
   ]);
 
@@ -458,11 +757,11 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
       });
       return;
     }
-    if (!selectedInterfaceId || !currentInterface) {
+    if (selectedInterfaces.length === 0 || !currentInterface) {
       setSubmitAlert({
         type: 'error',
-        title: '请选择接口/链路',
-        detail: '接口/链路为必填主输入维度（FR-01 / FR-02）。',
+        title: '请选择接口或接口分析组',
+        detail: '对象接口/接口分析组为必填主输入维度（FR-01 / FR-02）。',
       });
       return;
     }
@@ -556,8 +855,14 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
     const taskActiveFilterCount =
       queryConditionType === 'filter' ? activeFilterRows.length : 0;
 
+    const combinedInterfaceDisplay =
+      selectedInterfaces.length === 1
+        ? selectedInterfaces[0].name
+        : `${selectedInterfaces[0].name} 等 ${selectedInterfaces.length} 项`;
+    const combinedInterfaceCodes = selectedInterfaces.map((i) => i.code).join(',');
+
     const sampleRecs = generateSampleIpPairRecords(
-      currentInterface.name,
+      combinedInterfaceDisplay,
       frozenWindow.startTime,
       taskBatchIps,
       matchDirection,
@@ -570,8 +875,8 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
       id: newTaskId,
       creator: currentUserRole,
       creatorName: currentUserRole === 'admin' ? 'admin' : 'net_operator_01',
-      interfaceId: currentInterface.id,
-      interfaceName: currentInterface.name,
+      interfaceId: selectedInterfaces.map((i) => i.id).join(','),
+      interfaceName: combinedInterfaceDisplay,
       timePreset,
       timePresetLabel: frozenWindow.label,
       frozenStartTime: frozenWindow.startTime,
@@ -586,6 +891,8 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
       filterMode,
       filterRows: taskFilterRows,
       activeFilterCount: taskActiveFilterCount,
+      l2Protocol:
+        queryConditionType === 'filter' && filterMode === 'l2' ? l2Protocol : undefined,
       l2Vlan: queryConditionType === 'filter' ? l2Vlan : '',
       l2Mac: queryConditionType === 'filter' ? l2Mac : '',
       advancedExpr: queryConditionType === 'filter' ? advancedExpr : '',
@@ -601,7 +908,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
     };
 
     setTasks((prev) => [newTask, ...prev]);
-    setTaskTab('active');
+    setTaskTab('all');
 
     // Record telemetry & audit event (PRD 10.3 query_submit)
     setAuditLogs((prev) => [
@@ -611,7 +918,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
         user: newTask.creatorName,
         event: 'query_submit',
         taskId: newTaskId,
-        detail: `接口=${currentInterface.code}, 固化时间窗=[${frozenWindow.startTime} ~ ${frozenWindow.endTime}], 查询模式=${
+        detail: `接口/分析组=${combinedInterfaceCodes}, 固化时间窗=[${frozenWindow.startTime} ~ ${frozenWindow.endTime}], 查询模式=${
           queryConditionType === 'batch_ip'
             ? `批量IP(${taskBatchIps.length}个, 方向=${matchDirection})`
             : `过滤选择(${taskActiveFilterCount}组有效条件)`
@@ -619,21 +926,6 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
       },
       ...prev,
     ]);
-
-    setSubmitAlert({
-      type: 'success',
-      title: `任务提交成功（响应耗时 0.18s ≤ 2s），任务 ID：${newTaskId}`,
-      detail:
-        simOutcome === 'queue_busy'
-          ? `当前全局并发已达上限，任务已进入「排队中」（当前排队位置：第 3 位，预计等待约 5 分钟），相对时间已固化为 [${frozenWindow.startTime} ~ ${frozenWindow.endTime}]，排队不发生窗口漂移。`
-          : `已按所选「${
-              queryConditionType === 'batch_ip'
-                ? `批量IP（共 ${taskBatchIps.length} 个去重IP）`
-                : `过滤选择（共 ${taskActiveFilterCount} 组过滤条件）`
-            }」固化绝对时间范围 [${frozenWindow.startTime} ~ ${frozenWindow.endTime}]，正在按 ${
-              frozenWindow.shardsCount
-            } 个天级分片调度 ClickHouse 只读副本。`,
-    });
   };
 
   // Cancel running/queued task (FR-10)
@@ -678,12 +970,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
       simOutcome: 'normal', // succeed on retry
     };
     setTasks((prev) => [retriedTask, ...prev]);
-    setTaskTab('active');
-    setSubmitAlert({
-      type: 'success',
-      title: `已发起失败任务重试，生成新任务 ID：${retryTaskId}`,
-      detail: `严格沿用首次提交时固化的绝对时间范围 [${failedTask.frozenStartTime} ~ ${failedTask.frozenEndTime}] 与原查询条件（FR-10）。`,
-    });
+    setTaskTab('all');
   };
 
   // Delete task (FR-06)
@@ -786,10 +1073,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
 
   const displayedTasks = useMemo(() => {
     return visibleTasksByRole.filter((t) => {
-      if (taskTab === 'active') {
-        if (t.status !== 'queued' && t.status !== 'running' && t.status !== 'generating')
-          return false;
-      } else if (taskTab === 'completed') {
+      if (taskTab === 'completed') {
         if (
           t.status !== 'completed' &&
           t.status !== 'completed_truncated' &&
@@ -800,8 +1084,24 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
         if (t.status !== 'expired') return false;
       }
 
-      if (statusFilter !== 'ALL' && t.status !== statusFilter) {
-        return false;
+      if (statusFilter === 'completed_group') {
+        if (
+          t.status !== 'completed' &&
+          t.status !== 'completed_truncated' &&
+          t.status !== 'completed_empty' &&
+          t.status !== 'expired'
+        )
+          return false;
+      } else if (statusFilter === 'uncompleted_group') {
+        if (
+          t.status !== 'queued' &&
+          t.status !== 'running' &&
+          t.status !== 'generating' &&
+          t.status !== 'cancelled'
+        )
+          return false;
+      } else if (statusFilter === 'failed_group') {
+        if (t.status !== 'failed') return false;
       }
 
       if (taskKeyword.trim()) {
@@ -853,71 +1153,17 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="relative w-96" ref={dropdownRef}>
-                <button
-                  type="button"
-                  onClick={() => setInterfaceDropdownOpen((v) => !v)}
-                  className="w-full h-8 px-3 text-xs border border-gray-300 rounded-xs bg-white text-left flex items-center justify-between hover:border-[#0091ff] focus:outline-none focus:border-[#0091ff] cursor-pointer"
-                >
-                  <span className={currentInterface ? 'text-gray-800 truncate' : 'text-gray-400'}>
-                    {currentInterface ? currentInterface.name : '请选择对象接口'}
-                  </span>
-                  <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0 ml-2" />
-                </button>
-
-                {interfaceDropdownOpen && (
-                  <div className="absolute left-0 top-9 z-30 w-full bg-white border border-gray-200 rounded-xs shadow-lg">
-                    <div className="p-2 border-b border-gray-100">
-                      <div className="relative">
-                        <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2" />
-                        <input
-                          type="text"
-                          value={interfaceSearch}
-                          onChange={(e) => setInterfaceSearch(e.target.value)}
-                          placeholder="输入接口名称、编码或链路类型搜索..."
-                          className="w-full h-7 pl-8 pr-2 text-xs border border-gray-200 rounded-xs focus:outline-none focus:border-[#0091ff]"
-                        />
-                      </div>
-                    </div>
-                    <div className="max-h-52 overflow-y-auto divide-y divide-gray-50">
-                      {filteredInterfaces.length === 0 ? (
-                        <div className="p-3 text-center text-xs text-gray-400">
-                          无匹配的接口对象
-                        </div>
-                      ) : (
-                        filteredInterfaces.map((item) => (
-                          <button
-                            key={item.id}
-                            type="button"
-                            onClick={() => {
-                              setSelectedInterfaceId(item.id);
-                              setInterfaceDropdownOpen(false);
-                              setSubmitAlert(null);
-                            }}
-                            className={`w-full px-3 py-2 text-left text-xs hover:bg-[#f0f7ff] flex items-center justify-between cursor-pointer ${
-                              selectedInterfaceId === item.id
-                                ? 'bg-[#f0f7ff] text-[#0091ff] font-medium'
-                                : 'text-gray-700'
-                            }`}
-                          >
-                            <div className="truncate pr-2">{item.name}</div>
-                            <div className="text-[11px] text-gray-400 font-mono shrink-0">
-                              {item.bandwidth} · {item.lineType}
-                            </div>
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+              <InterfaceSelectorDropdown
+                interfaces={availableInterfaces}
+                selectedIds={selectedInterfaceIds}
+                onChange={(nextIds) => {
+                  setSelectedInterfaceIds(nextIds);
+                  setSubmitAlert(null);
+                }}
+                placeholder="请选择对象接口"
+                widthClass="w-[340px]"
+              />
             )}
-
-            <span className="text-[11px] text-gray-400">
-              {currentUserRole === 'admin'
-                ? `管理员权限：可检索全部 ${availableInterfaces.length} 个采集接口`
-                : `普通用户权限：仅展示本人已授权的 ${availableInterfaces.length} 个采集接口`}
-            </span>
           </div>
         </div>
 
@@ -998,24 +1244,9 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
                   </button>
                 </div>
               )}
-            </div>
-
-            {/* Live frozen absolute window preview */}
-            <div className="flex items-center gap-3 text-[11px] text-gray-500">
-              <span className="inline-flex items-center gap-1">
-                <Clock className="w-3 h-3 text-[#0091ff]" />
-                <span>提交时将固化绝对时间范围 (GMT+8)：</span>
-                <strong className="font-mono text-gray-800 tabular-nums">
-                  {timeWindowPreview.startTime} ~ {timeWindowPreview.endTime}
-                </strong>
-              </span>
-              <span>·</span>
-              <span>
-                按天分片并行数：<strong className="font-mono text-gray-800">{timeWindowPreview.shardsCount}</strong> 片（单次最大可选跨度 30 天）
-              </span>
               {timeWindowPreview.error && (
-                <span className="text-red-600 font-medium">
-                  · 校验提示：{timeWindowPreview.error}
+                <span className="text-[11px] text-red-600 font-medium">
+                  {timeWindowPreview.error}
                 </span>
               )}
             </div>
@@ -1085,47 +1316,70 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 pb-2.5 border-b border-gray-200">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-gray-800">
-                    批量IP（最多 100 个，支持单 IP / CIDR / IP 段）
-                  </span>
-                  <span className="text-[11px] text-gray-500">
-                    支持换行、逗号、空格、分号分隔，提交时自动解析、去重并固化
-                  </span>
+                <div className="flex flex-wrap items-center gap-6">
+                  <span className="text-xs font-semibold text-gray-800">批量IP</span>
+
+                  {/* Match Direction selector placed right after 批量IP label */}
+                  <div className="flex items-center gap-4 text-xs">
+                    <span className="text-gray-600">匹配方向：</span>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="batchIpMatchDir"
+                        checked={matchDirection === 'both'}
+                        onChange={() => setMatchDirection('both')}
+                        className="accent-[#0091ff]"
+                      />
+                      <span
+                        className={
+                          matchDirection === 'both'
+                            ? 'text-[#0091ff] font-medium'
+                            : 'text-gray-700'
+                        }
+                      >
+                        源或目的 (默认)
+                      </span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="batchIpMatchDir"
+                        checked={matchDirection === 'src'}
+                        onChange={() => setMatchDirection('src')}
+                        className="accent-[#0091ff]"
+                      />
+                      <span
+                        className={
+                          matchDirection === 'src'
+                            ? 'text-[#0091ff] font-medium'
+                            : 'text-gray-700'
+                        }
+                      >
+                        仅作为源
+                      </span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="batchIpMatchDir"
+                        checked={matchDirection === 'dst'}
+                        onChange={() => setMatchDirection('dst')}
+                        className="accent-[#0091ff]"
+                      />
+                      <span
+                        className={
+                          matchDirection === 'dst'
+                            ? 'text-[#0091ff] font-medium'
+                            : 'text-gray-700'
+                        }
+                      >
+                        仅作为目的
+                      </span>
+                    </label>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBatchIpText(PRESET_BATCH_IP_49_VALID);
-                      setSubmitAlert(null);
-                    }}
-                    className="px-2 py-1 text-[11px] text-gray-700 bg-white border border-gray-300 hover:border-[#0091ff] hover:text-[#0091ff] rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    示例：49个有效IP(含重复/CIDR/IP段)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBatchIpText(PRESET_BATCH_IP_WITH_INVALID);
-                      setSubmitAlert(null);
-                    }}
-                    className="px-2 py-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 hover:border-amber-400 rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    示例：含非法格式IP
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBatchIpText(PRESET_BATCH_IP_OVER_100);
-                      setSubmitAlert(null);
-                    }}
-                    className="px-2 py-1 text-[11px] text-red-700 bg-red-50 border border-red-200 hover:border-red-400 rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    示例：超100个上限(120个)
-                  </button>
-
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -1170,7 +1424,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
                 }`}
               />
 
-              {/* Live feedback bar & Match Direction (FR-13) */}
+              {/* Live feedback bar (FR-13) */}
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-4 text-xs">
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="font-medium text-gray-700">
@@ -1217,65 +1471,6 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
                       <span className="text-emerald-700">· 格式校验全部通过</span>
                     )
                   )}
-                </div>
-
-                {/* Match Direction selector */}
-                <div className="flex items-center gap-4">
-                  <span className="text-gray-600">匹配方向：</span>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="batchIpMatchDir"
-                      checked={matchDirection === 'both'}
-                      onChange={() => setMatchDirection('both')}
-                      className="accent-[#0091ff]"
-                    />
-                    <span
-                      className={
-                        matchDirection === 'both'
-                          ? 'text-[#0091ff] font-medium'
-                          : 'text-gray-700'
-                      }
-                    >
-                      源或目的 (默认)
-                    </span>
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="batchIpMatchDir"
-                      checked={matchDirection === 'src'}
-                      onChange={() => setMatchDirection('src')}
-                      className="accent-[#0091ff]"
-                    />
-                    <span
-                      className={
-                        matchDirection === 'src'
-                          ? 'text-[#0091ff] font-medium'
-                          : 'text-gray-700'
-                      }
-                    >
-                      仅作为源
-                    </span>
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="batchIpMatchDir"
-                      checked={matchDirection === 'dst'}
-                      onChange={() => setMatchDirection('dst')}
-                      className="accent-[#0091ff]"
-                    />
-                    <span
-                      className={
-                        matchDirection === 'dst'
-                          ? 'text-[#0091ff] font-medium'
-                          : 'text-gray-700'
-                      }
-                    >
-                      仅作为目的
-                    </span>
-                  </label>
                 </div>
               </div>
 
@@ -1351,262 +1546,184 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
               </label>
             </div>
 
-            <div className="bg-[#f7f8fa] border border-gray-200/90 rounded-xs p-4">
-              {filterMode === 'quick' && (
-                <>
-                  <div className="flex items-center justify-between mb-3 pb-2.5 border-b border-gray-200">
-                    <div className="flex items-center gap-2 relative">
-                      <span className="text-xs font-semibold text-gray-800">快速过滤器</span>
-                      <button
-                        type="button"
-                        onClick={() => setShowFilterRuleTip((v) => !v)}
-                        className="text-gray-400 hover:text-gray-600 cursor-pointer"
-                        title="查看过滤行逻辑说明"
-                      >
-                        <HelpCircle className="w-3.5 h-3.5" />
-                      </button>
-                      <span className="text-[11px] text-gray-500">
-                        行内各字段为「与 (AND)」关系，多行之间为「或 (OR)」关系
-                      </span>
-                      {showFilterRuleTip && (
-                        <div className="absolute left-20 top-6 z-20 w-96 p-2.5 bg-gray-800 text-white text-[11px] rounded-xs shadow-md">
-                          1. 源/目的 IP 支持：单 IP、CIDR、离散 IP（逗号或空格分隔）、IP 段（起-止）。
-                          <br />
-                          2. 源/目的端口支持：单端口 (1~65535)、端口段 (80-90)、离散端口 (80,443)。
-                          <br />
-                          3. 同一行内各字段为 AND 关系，多行之间为 OR 关系。
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFilterRows([
-                            {
-                              id: 'qf-row-err',
-                              srcIp: '999.168.1.1',
-                              srcPort: '70000',
-                              dstIp: '',
-                              dstPort: '443',
-                              protocol: 'TCP',
-                            },
-                          ]);
-                        }}
-                        className="px-2 py-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        示例：填充非法IP/端口测试定位
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFilterRows([
-                            {
-                              id: 'qf-row-empty',
-                              srcIp: '',
-                              srcPort: '',
-                              dstIp: '',
-                              dstPort: '',
-                              protocol: '全部',
-                            },
-                          ]);
-                        }}
-                        className="px-2 py-1 text-[11px] text-gray-600 bg-white border border-gray-300 hover:text-red-600 hover:border-red-300 rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        清空过滤行
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleAddFilterRow}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-[#0091ff] border border-[#0091ff] bg-white hover:bg-[#f0f7ff] rounded-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>添加新行</span>
-                      </button>
-                    </div>
+            {filterMode === 'quick' && (
+              <div className="bg-[#f7f8fa] border border-gray-200/90 rounded-xs p-4">
+                <div className="flex items-center justify-between mb-3 pb-2.5 border-b border-gray-200">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-gray-800">快速过滤器</span>
                   </div>
 
-                  {/* Column Headers matching prototype screenshot */}
-                  <div className="grid grid-cols-12 gap-3 mb-2 text-xs text-gray-600">
-                    <div className="col-span-3">源IP</div>
-                    <div className="col-span-2">源端口</div>
-                    <div className="col-span-3">目的IP</div>
-                    <div className="col-span-2">目的端口</div>
-                    <div className="col-span-1">协议</div>
-                    <div className="col-span-1 text-center">移除</div>
-                  </div>
-
-                  <div className="space-y-2.5">
-                    {filterRows.map((row) => {
-                      const srcIpErr = getFilterFieldError(row.id, 'srcIp');
-                      const srcPortErr = getFilterFieldError(row.id, 'srcPort');
-                      const dstIpErr = getFilterFieldError(row.id, 'dstIp');
-                      const dstPortErr = getFilterFieldError(row.id, 'dstPort');
-
-                      return (
-                        <div key={row.id} className="grid grid-cols-12 gap-3 items-start">
-                          <div className="col-span-3">
-                            <input
-                              type="text"
-                              value={row.srcIp}
-                              onChange={(e) =>
-                                handleFilterRowChange(row.id, 'srcIp', e.target.value)
-                              }
-                              placeholder="支持单个IP、离散IP、IP段，多个用逗号分隔"
-                              className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
-                                srcIpErr
-                                  ? 'border-red-500 bg-red-50/30'
-                                  : 'border-gray-300 focus:border-[#0091ff]'
-                              }`}
-                            />
-                            {srcIpErr && (
-                              <div className="mt-1 text-[11px] text-red-600">
-                                {srcIpErr.message}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="col-span-2">
-                            <input
-                              type="text"
-                              value={row.srcPort}
-                              onChange={(e) =>
-                                handleFilterRowChange(row.id, 'srcPort', e.target.value)
-                              }
-                              placeholder="支持单个端口、端口段、离散端口..."
-                              className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
-                                srcPortErr
-                                  ? 'border-red-500 bg-red-50/30'
-                                  : 'border-gray-300 focus:border-[#0091ff]'
-                              }`}
-                            />
-                            {srcPortErr && (
-                              <div className="mt-1 text-[11px] text-red-600">
-                                {srcPortErr.message}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="col-span-3">
-                            <input
-                              type="text"
-                              value={row.dstIp}
-                              onChange={(e) =>
-                                handleFilterRowChange(row.id, 'dstIp', e.target.value)
-                              }
-                              placeholder="支持单个IP、离散IP、IP段，多个用逗号分隔"
-                              className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
-                                dstIpErr
-                                  ? 'border-red-500 bg-red-50/30'
-                                  : 'border-gray-300 focus:border-[#0091ff]'
-                              }`}
-                            />
-                            {dstIpErr && (
-                              <div className="mt-1 text-[11px] text-red-600">
-                                {dstIpErr.message}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="col-span-2">
-                            <input
-                              type="text"
-                              value={row.dstPort}
-                              onChange={(e) =>
-                                handleFilterRowChange(row.id, 'dstPort', e.target.value)
-                              }
-                              placeholder="支持单个端口、端口段、离散端口..."
-                              className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
-                                dstPortErr
-                                  ? 'border-red-500 bg-red-50/30'
-                                  : 'border-gray-300 focus:border-[#0091ff]'
-                              }`}
-                            />
-                            {dstPortErr && (
-                              <div className="mt-1 text-[11px] text-red-600">
-                                {dstPortErr.message}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="col-span-1">
-                            <select
-                              value={row.protocol}
-                              onChange={(e) =>
-                                handleFilterRowChange(
-                                  row.id,
-                                  'protocol',
-                                  e.target.value as ProtocolType
-                                )
-                              }
-                              className="w-full h-8 px-2 text-xs bg-white border border-gray-300 rounded-xs text-gray-800 focus:outline-none focus:border-[#0091ff]"
-                            >
-                              <option value="全部">全部</option>
-                              <option value="TCP">TCP</option>
-                              <option value="UDP">UDP</option>
-                              <option value="ICMP">ICMP</option>
-                              <option value="其他">其他</option>
-                            </select>
-                          </div>
-
-                          <div className="col-span-1 flex justify-center pt-2">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveFilterRow(row.id)}
-                              className="text-gray-400 hover:text-red-500 transition-colors cursor-pointer"
-                              title="移除该过滤行"
-                            >
-                              <MinusCircle className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-
-              {filterMode === 'l2' && (
-                <div className="grid grid-cols-2 gap-6 max-w-2xl">
-                  <div>
-                    <label className="block text-xs text-gray-600 mb-1.5">VLAN ID</label>
-                    <input
-                      type="text"
-                      value={l2Vlan}
-                      onChange={(e) => setL2Vlan(e.target.value)}
-                      placeholder="支持单个VLAN或范围 (1-4094)"
-                      className="w-full h-8 px-2.5 text-xs bg-white border border-gray-300 rounded-xs focus:outline-none focus:border-[#0091ff]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-gray-600 mb-1.5">MAC 地址</label>
-                    <input
-                      type="text"
-                      value={l2Mac}
-                      onChange={(e) => setL2Mac(e.target.value)}
-                      placeholder="例如 00:1A:2B:3C:4D:5E"
-                      className="w-full h-8 px-2.5 text-xs bg-white border border-gray-300 rounded-xs focus:outline-none focus:border-[#0091ff]"
-                    />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAddFilterRow}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-[#0091ff] border border-[#0091ff] bg-white hover:bg-[#f0f7ff] rounded-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>添加新行</span>
+                    </button>
                   </div>
                 </div>
-              )}
 
-              {filterMode === 'advanced' && (
-                <div>
-                  <label className="block text-xs text-gray-600 mb-1.5">
-                    高级过滤表达式 (ClickHouse WHERE 子句附加条件)
-                  </label>
-                  <input
-                    type="text"
-                    value={advancedExpr}
-                    onChange={(e) => setAdvancedExpr(e.target.value)}
-                    placeholder="例如：dst_port IN (443, 8443) AND protocol = 'TCP'"
-                    className="w-full h-8 px-2.5 text-xs font-mono bg-white border border-gray-300 rounded-xs focus:outline-none focus:border-[#0091ff]"
-                  />
+                {/* Column Headers matching prototype screenshot */}
+                <div className="grid grid-cols-12 gap-3 mb-2 text-xs text-gray-600">
+                  <div className="col-span-3">源IP</div>
+                  <div className="col-span-2">源端口</div>
+                  <div className="col-span-3">目的IP</div>
+                  <div className="col-span-2">目的端口</div>
+                  <div className="col-span-1">协议</div>
+                  <div className="col-span-1 text-center">移除</div>
                 </div>
-              )}
-            </div>
+
+                <div className="space-y-2.5">
+                  {filterRows.map((row) => {
+                    const srcIpErr = getFilterFieldError(row.id, 'srcIp');
+                    const srcPortErr = getFilterFieldError(row.id, 'srcPort');
+                    const dstIpErr = getFilterFieldError(row.id, 'dstIp');
+                    const dstPortErr = getFilterFieldError(row.id, 'dstPort');
+
+                    return (
+                      <div key={row.id} className="grid grid-cols-12 gap-3 items-start">
+                        <div className="col-span-3">
+                          <input
+                            type="text"
+                            value={row.srcIp}
+                            onChange={(e) =>
+                              handleFilterRowChange(row.id, 'srcIp', e.target.value)
+                            }
+                            placeholder="支持单个IP、离散IP、IP段，多个用逗号分隔"
+                            className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
+                              srcIpErr
+                                ? 'border-red-500 bg-red-50/30'
+                                : 'border-gray-300 focus:border-[#0091ff]'
+                            }`}
+                          />
+                          {srcIpErr && (
+                            <div className="mt-1 text-[11px] text-red-600">
+                              {srcIpErr.message}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="col-span-2">
+                          <input
+                            type="text"
+                            value={row.srcPort}
+                            onChange={(e) =>
+                              handleFilterRowChange(row.id, 'srcPort', e.target.value)
+                            }
+                            placeholder="支持单个端口、端口段、离散端口..."
+                            className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
+                              srcPortErr
+                                ? 'border-red-500 bg-red-50/30'
+                                : 'border-gray-300 focus:border-[#0091ff]'
+                            }`}
+                          />
+                          {srcPortErr && (
+                            <div className="mt-1 text-[11px] text-red-600">
+                              {srcPortErr.message}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="col-span-3">
+                          <input
+                            type="text"
+                            value={row.dstIp}
+                            onChange={(e) =>
+                              handleFilterRowChange(row.id, 'dstIp', e.target.value)
+                            }
+                            placeholder="支持单个IP、离散IP、IP段，多个用逗号分隔"
+                            className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
+                              dstIpErr
+                                ? 'border-red-500 bg-red-50/30'
+                                : 'border-gray-300 focus:border-[#0091ff]'
+                            }`}
+                          />
+                          {dstIpErr && (
+                            <div className="mt-1 text-[11px] text-red-600">
+                              {dstIpErr.message}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="col-span-2">
+                          <input
+                            type="text"
+                            value={row.dstPort}
+                            onChange={(e) =>
+                              handleFilterRowChange(row.id, 'dstPort', e.target.value)
+                            }
+                            placeholder="支持单个端口、端口段、离散端口..."
+                            className={`w-full h-8 px-2.5 text-xs bg-white border rounded-xs text-gray-800 placeholder:text-gray-300 focus:outline-none ${
+                              dstPortErr
+                                ? 'border-red-500 bg-red-50/30'
+                                : 'border-gray-300 focus:border-[#0091ff]'
+                            }`}
+                          />
+                          {dstPortErr && (
+                            <div className="mt-1 text-[11px] text-red-600">
+                              {dstPortErr.message}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="col-span-1">
+                          <select
+                            value={row.protocol}
+                            onChange={(e) =>
+                              handleFilterRowChange(
+                                row.id,
+                                'protocol',
+                                e.target.value as ProtocolType
+                              )
+                            }
+                            className="w-full h-8 px-2 text-xs bg-white border border-gray-300 rounded-xs text-gray-800 focus:outline-none focus:border-[#0091ff]"
+                          >
+                            <option value="全部">全部</option>
+                            <option value="TCP">TCP</option>
+                            <option value="UDP">UDP</option>
+                            <option value="ICMP">ICMP</option>
+                            <option value="其他">其他</option>
+                          </select>
+                        </div>
+
+                        <div className="col-span-1 flex justify-center pt-2">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFilterRow(row.id)}
+                            className="text-gray-400 hover:text-red-500 transition-colors cursor-pointer"
+                            title="移除该过滤行"
+                          >
+                            <MinusCircle className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {filterMode === 'l2' && (
+              <Layer2FilterPanel
+                value={l2Protocol}
+                onChange={(nextProto) => {
+                  setL2Protocol(nextProto);
+                  setSubmitAlert(null);
+                }}
+              />
+            )}
+
+            {filterMode === 'advanced' && (
+              <AdvancedFilterPanel
+                value={advancedExpr}
+                onChange={(nextExpr) => {
+                  setAdvancedExpr(nextExpr);
+                  setSubmitAlert(null);
+                }}
+              />
+            )}
           </div>
         )}
 
@@ -1637,58 +1754,32 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
           </div>
         )}
 
-        {/* Submit Action Bar (FR-05 & 15.1 Wireframe) */}
-        <div className="ml-24 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={handleSubmitTask}
-              className="inline-flex items-center gap-1.5 px-5 py-2 bg-[#0091ff] hover:bg-[#007acc] text-white text-xs font-medium rounded-xs shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>提交查询任务</span>
-            </button>
-
-            <div className="text-xs text-gray-600 flex items-center gap-2">
-              <span>轻量采样规模预估：</span>
-              <strong
-                className={`font-mono tabular-nums ${
-                  estimatedRowCount > 1000000 ? 'text-red-600' : 'text-gray-900'
-                }`}
-              >
-                约 {estimatedRowCount.toLocaleString()} 行
-              </strong>
-              <span className="text-gray-400">|</span>
-              <span>
-                预计耗时：约{' '}
-                <strong className="font-mono text-gray-800">
-                  {Math.max(1, Math.ceil(timeWindowPreview.shardsCount * 1.5))}
-                </strong>{' '}
-                分钟
-              </span>
-            </div>
-          </div>
-
-          <div className="text-[11px] text-gray-500">
-            结果硬上限 <strong>100 万行</strong>（单文件 Excel 交付，保留期 <strong>7 天</strong>） · 默认查 <strong>IP 对表</strong>（分钟级明细，不聚合）
-          </div>
+        {/* Submit Action Bar */}
+        <div className="ml-24 flex items-center">
+          <button
+            type="button"
+            onClick={handleSubmitTask}
+            className="inline-flex items-center gap-1.5 px-5 py-2 bg-[#0091ff] hover:bg-[#007acc] text-white text-xs font-medium rounded-xs shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>提交查询任务</span>
+          </button>
         </div>
       </div>
 
-      {/* SECTION 2: MY TASKS LIST (FR-06 ~ FR-11) */}
+      {/* SECTION 2: TASKS LIST (FR-06 ~ FR-11) */}
       <div className="bg-white rounded-sm shadow-xs border border-gray-200 p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 mb-4 border-b border-gray-200">
           <div className="flex items-center gap-6">
-            <h3 className="text-sm font-semibold text-gray-900">我的任务</h3>
+            <h3 className="text-sm font-semibold text-gray-900">任务列表</h3>
 
-            {/* Status Tabs (FR-06: 进行中 / 已完成 / 已过期 / 全部) */}
+            {/* Status Tabs (默认选择全部tab，全部tab放在最前边第一位) */}
             <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-xs text-xs">
               {(
                 [
-                  { key: 'active', label: `进行中 (${tabCounts.active})` },
+                  { key: 'all', label: `全部 (${tabCounts.all})` },
                   { key: 'completed', label: `已完成 (${tabCounts.completed})` },
                   { key: 'expired', label: `已过期 (${tabCounts.expired})` },
-                  { key: 'all', label: `全部 (${tabCounts.all})` },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1707,7 +1798,7 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
             </div>
           </div>
 
-          {/* Right filters & tools */}
+          {/* Right filters */}
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2" />
@@ -1725,36 +1816,11 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
               onChange={(e) => setStatusFilter(e.target.value)}
               className="h-7 px-2 text-xs border border-gray-300 rounded-xs bg-white text-gray-700 focus:outline-none focus:border-[#0091ff]"
             >
-              <option value="ALL">全部状态明细</option>
-              <option value="queued">排队中</option>
-              <option value="running">执行中</option>
-              <option value="generating">生成结果中</option>
-              <option value="completed">已完成(正常)</option>
-              <option value="completed_truncated">已完成(结果截断)</option>
-              <option value="completed_empty">已完成(无匹配数据)</option>
-              <option value="failed">失败</option>
-              <option value="cancelled">已取消</option>
-              <option value="expired">已过期</option>
+              <option value="ALL">全部状态</option>
+              <option value="completed_group">已完成</option>
+              <option value="uncompleted_group">未完成</option>
+              <option value="failed_group">失败</option>
             </select>
-
-            <button
-              type="button"
-              onClick={handleSimulateTtlCleanup}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-gray-700 bg-white border border-gray-300 hover:border-[#0091ff] hover:text-[#0091ff] rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-              title="模拟时间推进触发 7 天 TTL 到期自动清理结果文件"
-            >
-              <Clock className="w-3.5 h-3.5" />
-              <span>模拟 7 天 TTL 过期清理</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowAuditModal(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-gray-700 bg-white border border-gray-300 hover:border-[#0091ff] hover:text-[#0091ff] rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Activity className="w-3.5 h-3.5 text-[#0091ff]" />
-              <span>埋点与审计日志 ({auditLogs.length})</span>
-            </button>
           </div>
         </div>
 
@@ -1764,13 +1830,17 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
             <thead>
               <tr className="bg-[#f7f8fa] border-b border-gray-200 text-gray-600">
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">任务 ID</th>
-                <th className="py-2.5 px-3 font-medium">查询条件摘要 (固化时间窗 &amp; OR 条件)</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">接口</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">时间范围</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap w-[250px]">
+                  查询条件摘要
+                </th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">提交时间</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">状态</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap w-44">分片进度</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">结果行数</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
-                  文件大小 / TTL
+                  文件大小
                 </th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
@@ -1778,30 +1848,22 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
             <tbody className="divide-y divide-gray-100">
               {displayedTasks.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-gray-400">
+                  <td colSpan={10} className="py-10 text-center text-gray-400">
                     当前筛选条件下暂无查询任务，可在上方填写查询条件并点击「提交查询任务」创建。
                   </td>
                 </tr>
               ) : (
                 displayedTasks.map((t) => {
-                  const dirShort =
-                    t.matchDirection === 'both'
-                      ? '源或目的'
-                      : t.matchDirection === 'src'
-                      ? '仅源'
-                      : '仅目的';
-
-                  const condParts: string[] = [];
-                  if (t.batchIps.length > 0) {
-                    condParts.push(`${t.batchIps.length}个IP(${dirShort})`);
-                  }
-                  if (t.activeFilterCount > 0) {
-                    condParts.push(`${t.activeFilterCount}组过滤行`);
-                  }
+                  const isCompletedStatus =
+                    t.status === 'completed' ||
+                    t.status === 'completed_truncated' ||
+                    t.status === 'completed_empty' ||
+                    t.status === 'expired';
+                  const isFailedStatus = t.status === 'failed';
 
                   return (
                     <tr key={t.id} className="hover:bg-blue-50/30 transition-colors">
-                      {/* Task ID */}
+                      {/* Column 1: Task ID */}
                       <td className="py-3 px-3 font-mono font-medium text-gray-900 whitespace-nowrap tabular-nums">
                         <div>{t.id}</div>
                         {t.retryFromTaskId && (
@@ -1811,90 +1873,43 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
                         )}
                       </td>
 
-                      {/* Query Condition Summary */}
+                      {/* Column 2: 接口 */}
                       <td className="py-3 px-3">
-                        <div className="font-medium text-gray-800 truncate max-w-md">
+                        <div
+                          className="font-medium text-gray-800 truncate max-w-[200px]"
+                          title={t.interfaceName}
+                        >
                           {t.interfaceName}
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-0.5 flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
-                          <span>
-                            [{t.frozenStartTime} ~ {t.frozenEndTime}] ({t.timePresetLabel})
-                          </span>
-                          <span>·</span>
-                          <span className="font-sans text-gray-700">
-                            {condParts.join(' OR ')}
-                          </span>
-                        </div>
-                        {t.failureReason && (
-                          <div className="mt-1 text-[11px] text-red-600 flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3 shrink-0" />
-                            <span>{t.failureReason}</span>
-                          </div>
-                        )}
                       </td>
 
-                      {/* Submit Time */}
+                      {/* Column 3: 时间范围 (单行显示时间段) */}
+                      <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums text-gray-800">
+                        {t.frozenStartTime} ~ {t.frozenEndTime}
+                      </td>
+
+                      {/* Column 4: 查询条件摘要 (列出查询条件，超出宽度变为+X条，移入Tooltip展示配置信息) */}
+                      <td className="py-3 px-3 w-[250px] max-w-[250px]">
+                        <QueryConditionSummaryCell task={t} />
+                      </td>
+
+                      {/* Column 5: Submit Time (去掉创建人行) */}
                       <td className="py-3 px-3 font-mono text-gray-600 whitespace-nowrap tabular-nums">
-                        <div>{t.submitTime}</div>
-                        <div className="text-[10px] text-gray-400 font-sans">
-                          创建人: {t.creatorName}
-                        </div>
+                        {t.submitTime}
                       </td>
 
-                      {/* Status */}
+                      {/* Column 6: Status (已完成 / 未完成 / 失败 三种颜色标识，去掉下方解释小字) */}
                       <td className="py-3 px-3 whitespace-nowrap">
-                        {t.status === 'queued' && (
-                          <div className="text-amber-700 font-medium">
-                            排队中
-                            {t.queuePosition && (
-                              <div className="text-[10px] text-gray-500 font-normal">
-                                第 {t.queuePosition} 位 · 约等 {t.estimatedWaitMin} 分钟
-                              </div>
-                            )}
-                          </div>
-                        )}
-                        {t.status === 'running' && (
-                          <div className="text-[#0091ff] font-medium">执行中 (CK检索)</div>
-                        )}
-                        {t.status === 'generating' && (
-                          <div className="text-[#0091ff] font-medium">生成结果中 (流式写Excel)</div>
-                        )}
-                        {t.status === 'completed' && (
-                          <div className="text-emerald-700 font-medium">已完成</div>
-                        )}
-                        {t.status === 'completed_truncated' && (
-                          <div>
-                            <div className="text-amber-700 font-semibold">已完成（结果截断）</div>
-                            <div className="text-[10px] text-amber-600">
-                              触顶 100 万行上限
-                            </div>
-                          </div>
-                        )}
-                        {t.status === 'completed_empty' && (
-                          <div>
-                            <div className="text-gray-700 font-medium">已完成</div>
-                            <div className="text-[10px] text-gray-400">无匹配数据</div>
-                          </div>
-                        )}
-                        {t.status === 'failed' && (
-                          <div className="text-red-600 font-medium">
-                            失败 {t.autoRetried ? '(已自动重试1次)' : ''}
-                          </div>
-                        )}
-                        {t.status === 'cancelled' && (
-                          <div className="text-gray-400">已取消</div>
-                        )}
-                        {t.status === 'expired' && (
-                          <div>
-                            <div className="text-gray-400 font-medium">已过期</div>
-                            <div className="text-[10px] text-gray-400">
-                              结果已清理，请重新查询
-                            </div>
-                          </div>
+                        {isCompletedStatus ? (
+                          <span className="text-emerald-600 font-medium">已完成</span>
+                        ) : isFailedStatus ? (
+                          <span className="text-red-600 font-medium">失败</span>
+                        ) : (
+                          <span className="text-amber-600 font-medium">未完成</span>
                         )}
                       </td>
 
-                      {/* Progress & Shards */}
+                      {/* Column 7: Progress & Shards */}
                       <td className="py-3 px-3 whitespace-nowrap">
                         <div className="flex items-center justify-between text-[11px] font-mono tabular-nums mb-1">
                           <span className="text-gray-700">{t.progress}%</span>
@@ -1905,78 +1920,36 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
                         <div className="w-full h-1.5 bg-gray-100 rounded-full overflow-hidden">
                           <div
                             className={`h-full transition-all duration-300 ${
-                              t.status === 'failed'
+                              isFailedStatus
                                 ? 'bg-red-500'
-                                : t.status === 'cancelled' || t.status === 'expired'
-                                ? 'bg-gray-300'
-                                : t.status === 'completed_truncated'
-                                ? 'bg-amber-500'
-                                : t.status === 'completed' || t.status === 'completed_empty'
+                                : isCompletedStatus
                                 ? 'bg-emerald-500'
-                                : 'bg-[#0091ff]'
+                                : 'bg-amber-500'
                             }`}
                             style={{ width: `${t.progress}%` }}
                           />
                         </div>
                       </td>
 
-                      {/* Result Rows */}
+                      {/* Column 8: Result Rows (去掉下方小字) */}
                       <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        {t.resultRows !== undefined &&
-                        (t.status === 'completed' ||
-                          t.status === 'completed_truncated' ||
-                          t.status === 'completed_empty' ||
-                          t.status === 'expired') ? (
-                          <div>
-                            <span
-                              className={
-                                t.status === 'completed_truncated'
-                                  ? 'text-amber-700 font-semibold'
-                                  : 'text-gray-900 font-medium'
-                              }
-                            >
-                              {t.resultRows.toLocaleString()}
-                            </span>
-                            {t.status === 'completed_truncated' && (
-                              <div className="text-[10px] text-amber-600 font-sans">
-                                仅前100万行
-                              </div>
-                            )}
-                          </div>
+                        {t.resultRows !== undefined && isCompletedStatus ? (
+                          <span className="text-gray-900 font-medium">
+                            {t.resultRows.toLocaleString()}
+                          </span>
                         ) : (
                           <span className="text-gray-400">—</span>
                         )}
                       </td>
 
-                      {/* File Size & TTL */}
-                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="text-gray-800">{t.fileSize || '—'}</div>
-                        {(t.status === 'completed' || t.status === 'completed_truncated') && (
-                          <div
-                            className={`text-[10px] font-sans ${
-                              t.ttlRemainingDays <= 1 ? 'text-amber-600 font-medium' : 'text-gray-400'
-                            }`}
-                          >
-                            {t.ttlRemainingDays <= 1
-                              ? '剩 1 天即将清理'
-                              : `保留剩余 ${t.ttlRemainingDays} 天`}
-                          </div>
-                        )}
+                      {/* Column 9: File Size (去掉下方小字) */}
+                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap text-gray-800">
+                        {t.fileSize || '—'}
                       </td>
 
-                      {/* Actions */}
+                      {/* Column 10: Actions */}
                       <td className="py-3 px-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-2.5">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedDetailTask(t)}
-                            className="inline-flex items-center gap-1 text-gray-600 hover:text-[#0091ff] cursor-pointer"
-                            title="查看固化参数与IP对表明细抽检"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>详情/抽检</span>
-                          </button>
-
                           {(t.status === 'completed' || t.status === 'completed_truncated') && (
                             <button
                               type="button"
@@ -2033,68 +2006,21 @@ export const LongPeriodIpQueryTab: React.FC<LongPeriodIpQueryTabProps> = ({
         </div>
       </div>
 
-      {/* FR-12 COMPLETION FLOATING POPUP (完成浮窗提示，参照 15.1 线框设计) */}
+      {/* SIMPLIFIED TOP-RIGHT TASK COMPLETION TOAST (右上角简洁任务完成提示，无执行按钮) */}
       {completionFloatTask && (
-        <div className="fixed bottom-6 right-6 z-40 w-96 bg-white border border-gray-200 rounded-sm shadow-2xl overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-2.5 bg-[#1b1d21] text-white">
-            <div className="flex items-center gap-2 text-xs font-semibold">
-              <FileSpreadsheet className="w-4 h-4 text-[#0091ff]" />
-              <span>任务完成 · {completionFloatTask.id}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setCompletionFloatTask(null)}
-              className="text-gray-400 hover:text-white text-xs cursor-pointer"
-            >
-              ✕
-            </button>
+        <div className="fixed top-14 right-6 z-50 bg-white border border-gray-200 rounded-xs shadow-lg px-4 py-3 flex items-center gap-3 text-xs">
+          <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+          <div className="text-gray-800 font-medium">
+            任务完成：{completionFloatTask.id}（{completionFloatTask.interfaceName}）查询已完成
           </div>
-          <div className="p-4 text-xs space-y-2.5">
-            <div className="font-medium text-gray-900">
-              {completionFloatTask.interfaceName} / {completionFloatTask.timePresetLabel} /{' '}
-              {completionFloatTask.batchIps.length > 0
-                ? `${completionFloatTask.batchIps.length}个IP`
-                : `${completionFloatTask.activeFilterCount}组过滤条件`}{' '}
-              查询已完成
-            </div>
-
-            <div className="flex items-center justify-between text-gray-600 bg-[#f7f8fa] px-3 py-2 rounded-xs border border-gray-200/80">
-              <span>结果行数：</span>
-              <strong className="font-mono text-sm text-gray-900 tabular-nums">
-                {completionFloatTask.resultRows?.toLocaleString()} 行 ({completionFloatTask.fileSize})
-              </strong>
-            </div>
-
-            {completionFloatTask.status === 'completed_truncated' && (
-              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-xs text-[11px] font-medium flex items-start gap-1.5">
-                <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                <span>
-                  结果已达 100 万行上限，仅返回前 100 万行，请缩小范围重查。
-                </span>
-              </div>
-            )}
-
-            <div className="pt-2 flex items-center justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setCompletionFloatTask(null)}
-                className="px-3 py-1.5 border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-              >
-                稍后处理
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  handleDownloadTaskExcel(completionFloatTask);
-                  setCompletionFloatTask(null);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#0091ff] hover:bg-[#007acc] text-white font-medium rounded-xs cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>下载 Excel</span>
-              </button>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={() => setCompletionFloatTask(null)}
+            className="ml-2 text-gray-400 hover:text-gray-600 cursor-pointer"
+            title="关闭提示"
+          >
+            ✕
+          </button>
         </div>
       )}
 
